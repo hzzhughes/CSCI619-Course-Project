@@ -19,8 +19,11 @@ def offline_oracle(w_sample, Sigma, k, lambda_penalty=1, method="gurobi"):
     return np.rint(xi.X).astype(np.float32)
 
 
-class ContextualTS:
-    """Contextual Thompson Sampling with per-item linear models."""
+class ContextualBandit:
+    """Parent class for contextual bandits with per-item linear models.
+
+    Implements shared posterior, sampling, and parameter updates.
+    """
 
     def __init__(
         self,
@@ -40,10 +43,11 @@ class ContextualTS:
         self.lambda_penalty = lambda_penalty
         self.noise_std = noise_std
         self.oracle = oracle
-        self.A_beta = [
-            prior_precision * np.eye(self.d_feature, dtype=np.float32) for _ in range(d)
-        ]
-        self.b_beta = [np.zeros(self.d_feature, dtype=np.float32) for _ in range(d)]
+        # Store A and b as stacked numpy arrays for efficient batch updates
+        self.A_beta = np.tile(
+            prior_precision * np.eye(self.d_feature, dtype=np.float32), (d, 1, 1)
+        )
+        self.b_beta = np.zeros((d, self.d_feature), dtype=np.float32)
 
     def posterior_for_item(self, i):
         A = self.A_beta[i]
@@ -60,6 +64,48 @@ class ContextualTS:
             betas[i] = np.random.multivariate_normal(mu, cov).astype(np.float32)
         return betas
 
+    def update(self, sel_idx, phi_x, item_obs):
+        # sel_idx: indices selected, item_obs: observations aligned to sel_idx
+        sel_idx = np.asarray(sel_idx, dtype=int)
+        if sel_idx.size == 0:
+            return
+
+        # Precompute outer product (same for all selected items in this context)
+        phi_outer = np.outer(phi_x, phi_x) / (self.noise_std ** 2)
+
+        # Batch-add to the selected A matrices using broadcasting
+        self.A_beta[sel_idx] += phi_outer
+
+        # Prepare item observations vector and update b in batch
+        obs_vec = np.asarray(item_obs, dtype=np.float32) / (self.noise_std ** 2)
+        self.b_beta[sel_idx] += np.outer(obs_vec, phi_x)
+
+
+class ContextualTS(ContextualBandit):
+    """Contextual Thompson Sampling with per-item linear models."""
+
+    def __init__(
+        self,
+        d,
+        k,
+        d_feature,
+        Sigma,
+        lambda_penalty=1.0,
+        prior_precision=1.0,
+        noise_std=0.1,
+        oracle=offline_oracle,
+    ):
+        super().__init__(
+            d,
+            k,
+            d_feature,
+            Sigma,
+            lambda_penalty=lambda_penalty,
+            prior_precision=prior_precision,
+            noise_std=noise_std,
+            oracle=oracle,
+        )
+
     def act(self, phi_x, method="gurobi"):
         betas = self.sample_betas()
         w_sample = betas @ phi_x
@@ -74,14 +120,8 @@ class ContextualTS:
 
         return z, w_sample
 
-    def update(self, sel_idx, phi_x, item_obs):
-        # sel_idx: indices selected, item_obs: observations aligned to sel_idx
-        for idx_i, obs in zip(sel_idx, item_obs):
-            self.A_beta[idx_i] += np.outer(phi_x, phi_x) / (self.noise_std**2)
-            self.b_beta[idx_i] += (phi_x * obs) / (self.noise_std**2)
 
-
-class ContextualUCB:
+class ContextualUCB(ContextualBandit):
     """Contextual Upper Confidence Bound (LinUCB) with per-item linear models."""
 
     def __init__(
@@ -96,18 +136,17 @@ class ContextualUCB:
         noise_std=0.1,  # Still used to scale the precision updates correctly
         oracle=offline_oracle,
     ):
-        self.d = d
-        self.k = k
-        self.d_feature = d_feature
-        self.Sigma = Sigma
-        self.lambda_penalty = lambda_penalty
+        super().__init__(
+            d,
+            k,
+            d_feature,
+            Sigma,
+            lambda_penalty=lambda_penalty,
+            prior_precision=prior_precision,
+            noise_std=noise_std,
+            oracle=oracle,
+        )
         self.alpha = alpha
-        self.noise_std = noise_std
-        self.oracle = oracle
-        self.A_beta = [
-            prior_precision * np.eye(self.d_feature, dtype=np.float32) for _ in range(d)
-        ]
-        self.b_beta = [np.zeros(self.d_feature, dtype=np.float32) for _ in range(d)]
 
     def get_ucb_weights(self, phi_x):
         """Computes w^{UCB} = \hat{w} + \alpha * \sqrt{\phi^T A^{-1} \phi}"""
@@ -146,9 +185,3 @@ class ContextualUCB:
         z = np.asarray(z, dtype=np.float32)
 
         return z, w_ucb
-
-    def update(self, sel_idx, phi_x, item_obs):
-        # The exact same Ridge Regression update logic as TS
-        for idx_i, obs in zip(sel_idx, item_obs):
-            self.A_beta[idx_i] += np.outer(phi_x, phi_x) / (self.noise_std**2)
-            self.b_beta[idx_i] += (phi_x * obs) / (self.noise_std**2)

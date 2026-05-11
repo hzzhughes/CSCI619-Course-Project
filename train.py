@@ -1,3 +1,4 @@
+import os
 import random
 
 import numpy as np
@@ -344,6 +345,7 @@ def train_dynamic_dfl_cross_fitting(
     steps_per_gradient=20,
     num_samples=10,
     epsilon=0.1,
+    output_dim=None,
 ):
     """
     Trains phi_action using Decision-Focused Learning via Cross-Fitting.
@@ -362,12 +364,41 @@ def train_dynamic_dfl_cross_fitting(
             # ---------------------------------------------------------
             # 1. LOAD THE FROZEN ENVIRONMENT
             # ---------------------------------------------------------
-            phi_minus_k = FeatureMapNN(input_dim=3, output_dim=7)
+            # Determine the appropriate output dim for the frozen phi_minus_k
             try:
-                # Matches the file naming from your evaluate_cross_fitting loop
-                phi_minus_k.load_state_dict(torch.load(f"phi_minus_k_fold_{k+1}.pt"))
-            except FileNotFoundError:
-                raise Exception(f"Fold {k+1} model missing! Run evaluate first.")
+                odim = phi_action.net[-1].out_features
+            except Exception:
+                odim = output_dim or 7
+
+            phi_minus_k = FeatureMapNN(input_dim=3, output_dim=odim)
+
+            # Prefer loading the out-of-fold model that matches the output dim if present
+            od_filename = f"phi_minus_k_fold_{k+1}_od{odim}.pt"
+            base_filename = f"phi_minus_k_fold_{k+1}.pt"
+
+            if os.path.exists(od_filename):
+                phi_minus_k.load_state_dict(torch.load(od_filename))
+                print(f"Loaded pre-trained phi^(-{k+1}) from {od_filename} for fold {k+1}.")
+            elif os.path.exists(base_filename):
+                try:
+                    phi_minus_k.load_state_dict(torch.load(base_filename))
+                    print(f"Loaded pre-trained phi^(-{k+1}) from {base_filename} for fold {k+1}.")
+                except RuntimeError:
+                    # Shape mismatch: training a new matching-dim model instead
+                    print(
+                        f"Found {base_filename} but shape mismatch with required output dim {odim}; retraining phi^(-{k+1})."
+                    )
+                    D_minus_k = [dataset[i] for i in train_idx]
+                    phi_minus_k = train_dynamic_feature_map(D_minus_k, epochs=10, output_dim=odim)
+                    torch.save(phi_minus_k.state_dict(), od_filename)
+                    print(f"Trained phi^(-{k+1}) for fold {k+1} and saved to {od_filename}.")
+            else:
+                # No pre-trained model found: train one and save with od suffix
+                print(f"No pre-trained model found for fold {k+1}. Training a new phi^(-{k+1}).")
+                D_minus_k = [dataset[i] for i in train_idx]
+                phi_minus_k = train_dynamic_feature_map(D_minus_k, epochs=10, output_dim=odim)
+                torch.save(phi_minus_k.state_dict(), od_filename)
+                print(f"Trained phi^(-{k+1}) for fold {k+1} and saved to {od_filename}.")
 
             phi_minus_k.eval()
             D_k = [dataset[i] for i in val_idx]

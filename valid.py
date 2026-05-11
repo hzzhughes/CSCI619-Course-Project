@@ -58,7 +58,7 @@ def evaluate_feature_map_performance(
                 Sigma=S_matrix,
                 lambda_penalty=lambda_penalty,
                 prior_precision=1.0,
-                alpha=1.5,
+                alpha=1,
                 noise_std=0.1,
                 oracle=exact_solver_fn,
             )

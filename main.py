@@ -1,3 +1,6 @@
+import os
+
+import hydra
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -6,8 +9,8 @@ import torch
 # Import your local modules
 from data import generate_combinatorial_dataset, generate_test_environments
 from mab import offline_oracle
+from omegaconf import DictConfig
 from sklearn.model_selection import KFold
-from tqdm import tqdm  # <--- Imported tqdm
 from train import (
     FeatureMapNN,
     train_dynamic_dfl_cross_fitting,
@@ -16,30 +19,35 @@ from train import (
 from valid import evaluate_feature_map_performance
 
 
-def main():
-    # ==========================================
-    # 1. Global Hyperparameters
-    # ==========================================
-    N_INSTANCES = 100  # Offline trajectories
-    T_HORIZON = 200  # Offline time horizon
-    N_TEST = 30  # Number of test environments
-    TEST_HORIZON = 200  # Online test horizon
-    K_FOLDS = 5
-    GLOBAL_SEED = 42
+@hydra.main(config_path="conf", config_name="config")
+def main(cfg: DictConfig):
+    # Restore original working directory so file I/O stays consistent
+    os.chdir(hydra.utils.get_original_cwd())
 
-    configs = [(20, 5), (20, 10), (50, 10)]
-    algorithms = ["TS", "UCB"]
+    # ==========================================
+    # 1. Global Hyperparameters (from Hydra config)
+    # ==========================================
+    N_INSTANCES = cfg.experiment.N_INSTANCES  # Offline trajectories
+    T_HORIZON = cfg.experiment.T_HORIZON  # Offline time horizon
+    N_TEST = cfg.experiment.N_TEST  # Number of test environments
+    TEST_HORIZON = cfg.experiment.TEST_HORIZON  # Online test horizon
+    K_FOLDS = cfg.experiment.K_FOLDS
+    GLOBAL_SEED = cfg.experiment.GLOBAL_SEED
+
+    configs = [tuple(c) for c in cfg.experiment.configs]
+    algorithms = list(cfg.experiment.algorithms)
+    output_dims = list(cfg.experiment.output_dims)
 
     all_results = {}
 
     print("\n🚀 STARTING EXPERIMENTAL PIPELINE")
     print("=" * 60)
 
-    # Wrap the main configuration loop with a tqdm progress bar
-    for d, K in tqdm(configs, desc="Overall Progress", position=0):
+    # Main configuration loop
+    for d, K in configs:
 
-        # We use tqdm.write() instead of print() so it doesn't break the progress bar visual
-        tqdm.write(f"\n--- Running Config: Library Size (d)={d}, Slate (K)={K} ---")
+        # Print current configuration
+        print(f"\n--- Running Config: Library Size (d)={d}, Slate (K)={K} ---")
 
         # ==========================================
         # 2. Generate Environment & Diversity Matrix
@@ -53,7 +61,7 @@ def main():
         # ==========================================
         # 3. Generate Offline Dataset
         # ==========================================
-        tqdm.write("[1/5] Generating Offline Dataset...")
+        print("[1/5] Generating Offline Dataset...")
         offline_dataset = generate_combinatorial_dataset(
             N=N_INSTANCES, T=T_HORIZON, d=d, K=K, random_seed=GLOBAL_SEED
         )
@@ -61,170 +69,170 @@ def main():
         kf = KFold(n_splits=K_FOLDS, shuffle=True, random_state=GLOBAL_SEED)
         fold_indices = list(kf.split(offline_dataset))
 
-        # ==========================================
-        # 4. Train 2-Stage MSE Baseline & Folds
-        # ==========================================
-        tqdm.write("[2/5] Training 2-Stage MSE Baseline...")
-        # CHANGED: Set to 7 (or just remove the argument to use default)
-        phi_mse_model = train_dynamic_feature_map(
-            offline_dataset, epochs=50, output_dim=7
-        )
+        # Sweep over specified output dimensions (allows misspecification experiments)
+        for output_dim in output_dims:
+            print(f"[2/5] Training 2-Stage MSE Baseline (output_dim={output_dim})...")
+            phi_mse_model = train_dynamic_feature_map(
+                offline_dataset,
+                epochs=cfg.training.phi_mse_epochs,
+                output_dim=output_dim,
+            )
 
-        tqdm.write("[3/5] Pre-training Out-of-Fold Models...")
-        for k_fold, (train_idx, val_idx) in enumerate(
-            tqdm(fold_indices, desc="Cross-Fitting Folds", leave=False, position=1)
-        ):
-            model_filename = f"phi_minus_k_fold_{k_fold+1}.pt"
-            D_minus_k = [offline_dataset[i] for i in train_idx]
+            print(f"[3/5] Pre-training Out-of-Fold Models (od={output_dim})...")
+            for k_fold, (train_idx, val_idx) in enumerate(fold_indices):
+                model_filename = f"phi_minus_k_fold_{k_fold+1}.pt"
+                D_minus_k = [offline_dataset[i] for i in train_idx]
 
-            # CHANGED: Set to 7
-            phi_minus_k = train_dynamic_feature_map(D_minus_k, epochs=30, output_dim=7)
-            torch.save(phi_minus_k.state_dict(), model_filename)
+                phi_minus_k = train_dynamic_feature_map(
+                    D_minus_k, epochs=cfg.training.phi_minus_k_epochs, output_dim=output_dim
+                )
+                torch.save(phi_minus_k.state_dict(), model_filename)
 
-        # ==========================================
-        # 5. Train Decision-Focused (DFL) Model
-        # ==========================================
-        tqdm.write("[4/5] Training Decision-Focused (DFL) Model...")
+            # ==========================================
+            # 5. Train Decision-Focused (DFL) Model
+            # ==========================================
+            print(f"[4/5] Training Decision-Focused (DFL) Model (od={output_dim})...")
 
-        # CHANGED: Set back to 7
-        phi_dfl_model = FeatureMapNN(input_dim=3, output_dim=7)
+            phi_dfl_model = FeatureMapNN(input_dim=3, output_dim=output_dim)
 
-        # Warm-start will now succeed because both are [7, 4] and [7]
-        phi_dfl_model.load_state_dict(phi_mse_model.state_dict())
+            # Try warm-start from mse model; if shapes mismatch, skip warm-start
+            try:
+                phi_dfl_model.load_state_dict(phi_mse_model.state_dict())
+            except Exception:
+                print("Warm-start failed (shape mismatch); continuing with random init.")
 
-        phi_dfl_model = train_dynamic_dfl_cross_fitting(
-            dataset=offline_dataset,
-            fold_indices=fold_indices,
-            phi_action=phi_dfl_model,
-            S_matrix=S_matrix,
-            exact_solver_fn=offline_oracle,
-            lambda_penalty=1.0,
-            LIBRARY_SIZE=d,
-            SLATE_SIZE=K,
-            dfl_epochs=10,
-            lr=1e-4,
-        )
-
-        # ==========================================
-        # 6. Generate Test Environments
-        # ==========================================
-        tqdm.write("[5/5] Generating Test Environments...")
-        test_environments = generate_test_environments(
-            N_test=N_TEST, T_steps=TEST_HORIZON, d_items=d, random_seed=GLOBAL_SEED
-        )
-
-        # ==========================================
-        # 7. Evaluate Online Algorithms & Plot
-        # ==========================================
-        all_results[(d, K)] = {}
-
-        # Wrapped the algorithm evaluation loop with a nested progress bar
-        for algo in tqdm(
-            algorithms, desc=f"Evaluating Algorithms (d={d})", leave=False, position=1
-        ):
-
-            mean_oracle, se_oracle = evaluate_feature_map_performance(
-                phi_model=None,
-                test_envs=test_environments,
+            phi_dfl_model = train_dynamic_dfl_cross_fitting(
+                dataset=offline_dataset,
+                fold_indices=fold_indices,
+                phi_action=phi_dfl_model,
                 S_matrix=S_matrix,
                 exact_solver_fn=offline_oracle,
                 lambda_penalty=1.0,
+                LIBRARY_SIZE=d,
                 SLATE_SIZE=K,
-                mab_method=algo,
+                dfl_epochs=cfg.training.dfl_epochs,
+                lr=cfg.training.lr,
+                output_dim=output_dim,
             )
 
-            mean_mse, se_mse = evaluate_feature_map_performance(
-                phi_model=phi_mse_model,
-                test_envs=test_environments,
-                S_matrix=S_matrix,
-                exact_solver_fn=offline_oracle,
-                lambda_penalty=1.0,
-                SLATE_SIZE=K,
-                mab_method=algo,
+            # ==========================================
+            # 6. Generate Test Environments
+            # ==========================================
+            print("[5/5] Generating Test Environments...")
+            test_environments = generate_test_environments(
+                N_test=N_TEST, T_steps=TEST_HORIZON, d_items=d, random_seed=GLOBAL_SEED
             )
 
-            mean_dfl, se_dfl = evaluate_feature_map_performance(
-                phi_model=phi_dfl_model,
-                test_envs=test_environments,
-                S_matrix=S_matrix,
-                exact_solver_fn=offline_oracle,
-                lambda_penalty=1.0,
-                SLATE_SIZE=K,
-                mab_method=algo,
-            )
+            # ==========================================
+            # 7. Evaluate Online Algorithms & Plot
+            # ==========================================
+            all_results[(d, K, output_dim)] = {}
 
-            all_results[(d, K)][algo] = {
-                "oracle": (mean_oracle, se_oracle),
-                "mse": (mean_mse, se_mse),
-                "dfl": (mean_dfl, se_dfl),
-            }
+            # Evaluate algorithms
+            for algo in algorithms:
 
-            # ------------------------------------------
-            # Automatically Generate & Save Plots
-            # ------------------------------------------
-            plt.figure(figsize=(10, 6))
-            time_steps = np.arange(TEST_HORIZON)
+                mean_oracle, se_oracle = evaluate_feature_map_performance(
+                    phi_model=None,
+                    test_envs=test_environments,
+                    S_matrix=S_matrix,
+                    exact_solver_fn=offline_oracle,
+                    lambda_penalty=1.0,
+                    SLATE_SIZE=K,
+                    mab_method=algo,
+                )
 
-            plt.plot(
-                time_steps,
-                mean_mse,
-                label="Two-Stage (MSE)",
-                color="#E66100",
-                linewidth=2.5,
-            )
-            plt.fill_between(
-                time_steps,
-                mean_mse - se_mse,
-                mean_mse + se_mse,
-                color="#E66100",
-                alpha=0.2,
-            )
+                mean_mse, se_mse = evaluate_feature_map_performance(
+                    phi_model=phi_mse_model,
+                    test_envs=test_environments,
+                    S_matrix=S_matrix,
+                    exact_solver_fn=offline_oracle,
+                    lambda_penalty=1.0,
+                    SLATE_SIZE=K,
+                    mab_method=algo,
+                )
 
-            plt.plot(
-                time_steps,
-                mean_dfl,
-                label="Decision-Focused (DFL)",
-                color="#5D3A9B",
-                linewidth=2.5,
-            )
-            plt.fill_between(
-                time_steps,
-                mean_dfl - se_dfl,
-                mean_dfl + se_dfl,
-                color="#5D3A9B",
-                alpha=0.2,
-            )
+                mean_dfl, se_dfl = evaluate_feature_map_performance(
+                    phi_model=phi_dfl_model,
+                    test_envs=test_environments,
+                    S_matrix=S_matrix,
+                    exact_solver_fn=offline_oracle,
+                    lambda_penalty=1.0,
+                    SLATE_SIZE=K,
+                    mab_method=algo,
+                )
 
-            plt.plot(
-                time_steps,
-                mean_oracle,
-                label="Oracle (True Features)",
-                color="#2CA02C",
-                linewidth=2.5,
-                linestyle="--",
-            )
-            plt.fill_between(
-                time_steps,
-                mean_oracle - se_oracle,
-                mean_oracle + se_oracle,
-                color="#2CA02C",
-                alpha=0.2,
-            )
+                all_results[(d, K, output_dim)][algo] = {
+                    "oracle": (mean_oracle, se_oracle),
+                    "mse": (mean_mse, se_mse),
+                    "dfl": (mean_dfl, se_dfl),
+                }
 
-            plt.title(
-                f"Combinatorial {algo} Regret: d={d}, K={K}",
-                fontsize=16,
-                fontweight="bold",
-            )
-            plt.xlabel("Time Step (t)", fontsize=14)
-            plt.ylabel("Average Cumulative Regret", fontsize=14)
-            plt.legend(fontsize=12, loc="upper left")
-            plt.grid(True, linestyle="--", alpha=0.6)
-            plt.tight_layout()
+                # ------------------------------------------
+                # Automatically Generate & Save Plots
+                # ------------------------------------------
+                plt.figure(figsize=(10, 6))
+                time_steps = np.arange(TEST_HORIZON)
 
-            plot_filename = f"results_regret_{algo}_d{d}_k{K}.png"
-            plt.savefig(plot_filename)
-            plt.close()
+                plt.plot(
+                    time_steps,
+                    mean_mse,
+                    label="Two-Stage (MSE)",
+                    color="#E66100",
+                    linewidth=2.5,
+                )
+                plt.fill_between(
+                    time_steps,
+                    mean_mse - se_mse,
+                    mean_mse + se_mse,
+                    color="#E66100",
+                    alpha=0.2,
+                )
+
+                plt.plot(
+                    time_steps,
+                    mean_dfl,
+                    label="Decision-Focused (DFL)",
+                    color="#5D3A9B",
+                    linewidth=2.5,
+                )
+                plt.fill_between(
+                    time_steps,
+                    mean_dfl - se_dfl,
+                    mean_dfl + se_dfl,
+                    color="#5D3A9B",
+                    alpha=0.2,
+                )
+
+                plt.plot(
+                    time_steps,
+                    mean_oracle,
+                    label="Oracle (True Features)",
+                    color="#2CA02C",
+                    linewidth=2.5,
+                    linestyle="--",
+                )
+                plt.fill_between(
+                    time_steps,
+                    mean_oracle - se_oracle,
+                    mean_oracle + se_oracle,
+                    color="#2CA02C",
+                    alpha=0.2,
+                )
+
+                plt.title(
+                    f"Combinatorial {algo} Regret: d={d}, K={K}, od={output_dim}",
+                    fontsize=16,
+                    fontweight="bold",
+                )
+                plt.xlabel("Time Step (t)", fontsize=14)
+                plt.ylabel("Average Cumulative Regret", fontsize=14)
+                plt.legend(fontsize=12, loc="upper left")
+                plt.grid(True, linestyle="--", alpha=0.6)
+                plt.tight_layout()
+
+                plot_filename = f"results_regret_{algo}_d{d}_k{K}_od{output_dim}.png"
+                plt.savefig(plot_filename)
+                plt.close()
 
     # ==========================================
     # 8. Export Final Regrets to CSV
@@ -232,12 +240,13 @@ def main():
     print("\n[6/6] Exporting final regrets to CSV...")
     csv_data = []
 
-    for (d, K), algo_results in all_results.items():
+    for (d, K, output_dim), algo_results in all_results.items():
         for algo, models in algo_results.items():
             csv_data.append(
                 {
                     "Library Size (d)": d,
                     "Slate Size (K)": K,
+                    "Output_Dim": output_dim,
                     "Algorithm": algo,
                     "Oracle_Final_Regret": models["oracle"][0][-1],
                     "Oracle_SE": models["oracle"][1][-1],

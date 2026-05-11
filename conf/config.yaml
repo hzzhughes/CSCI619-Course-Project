@@ -1,0 +1,27 @@
+# Hydra configuration for the experimental pipeline
+experiment:
+  N_INSTANCES: 100
+  T_HORIZON: 200
+  N_TEST: 30
+  TEST_HORIZON: 200
+  K_FOLDS: 5
+  GLOBAL_SEED: 42
+  configs:
+    - [20, 5]
+    - [20, 10]
+    - [40, 10]
+  algorithms: [TS, UCB]
+  output_dims: [3,7]
+
+training:
+  phi_mse_epochs: 50
+  phi_minus_k_epochs: 30
+  dfl_epochs: 10
+  lr: 0.0001
+
+# Keep Hydra from changing our working directory so file IO behaves the same
+hydra:
+  run:
+    dir: .
+  job:
+    chdir: false
